@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>logspine operations</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1b1f23;
+    --bg: #ffffff;
+    --muted: #6a737d;
+    --border: #d0d7de;
+    --accent: #0969da;
+    --ok: #1a7f37;
+    --warn: #9a6700;
+    --bad: #cf222e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 1.5rem;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+  }
+  h1 { font-size: 1.4rem; margin: 0 0 0.25rem; }
+  h2 { font-size: 1.05rem; margin: 1.5rem 0 0.5rem; }
+  .muted { color: var(--muted); }
+  #topbar {
+    display: flex;
+    gap: 1.5rem;
+    align-items: baseline;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.75rem;
+    margin-bottom: 1rem;
+  }
+  .badge {
+    display: inline-block;
+    padding: 0.1rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: white;
+  }
+  .badge.healthy { background: var(--ok); }
+  .badge.degraded { background: var(--warn); }
+  .badge.failed { background: var(--bad); }
+  .badge.unknown { background: var(--muted); }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 0.9rem;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 0.35rem 0.6rem;
+    text-align: left;
+    white-space: nowrap;
+  }
+  th { background: rgba(9, 105, 218, 0.08); }
+  tr.stream-row { cursor: pointer; }
+  tr.stream-row:hover { background: rgba(9, 105, 218, 0.06); }
+  #error-banner {
+    display: none;
+    background: rgba(207, 34, 46, 0.1);
+    border: 1px solid var(--bad);
+    color: var(--bad);
+    padding: 0.6rem 0.8rem;
+    border-radius: 6px;
+    margin-bottom: 1rem;
+    font-size: 0.9rem;
+  }
+  .detail-block { margin: 0.5rem 0 1.25rem 0.5rem; }
+  code { font-size: 0.85rem; word-break: break-all; }
+  .note { font-size: 0.8rem; color: var(--muted); margin: 0.25rem 0 0.5rem; }
+</style>
+</head>
+<body>
+  <div id="error-banner"></div>
+
+  <div id="topbar">
+    <div>
+      <h1 id="app-name">logspine</h1>
+      <div class="muted">version <span id="app-version">-</span></div>
+    </div>
+    <div>
+      <div class="muted">status</div>
+      <span id="health-badge" class="badge unknown">unknown</span>
+    </div>
+    <div class="muted" id="last-poll"></div>
+  </div>
+
+  <h2>Streams</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>name</th>
+        <th>start</th>
+        <th>next</th>
+        <th>high watermark</th>
+        <th>records</th>
+        <th>bytes</th>
+        <th>segments</th>
+        <th>replicas</th>
+      </tr>
+    </thead>
+    <tbody id="streams-body"></tbody>
+  </table>
+  <div id="stream-detail"></div>
+
+  <h2>Health checks</h2>
+  <table>
+    <thead><tr><th>name</th><th>status</th><th>detail</th></tr></thead>
+    <tbody id="checks-body"></tbody>
+  </table>
+
+  <h2>Metrics</h2>
+  <table>
+    <thead><tr><th>name</th><th>kind</th><th>value</th></tr></thead>
+    <tbody id="metrics-body"></tbody>
+  </table>
+
+<script>
+// This page is a read-only mirror of the /api/* endpoints. It has no
+// forms and no button ever issues anything but a GET, on purpose: an
+// operations page for a storage engine must not be a place where a
+// misclick can change state.
+(function () {
+  "use strict";
+
+  var POLL_MS = 2000;
+  var expandedStream = null;
+
+  function el(id) { return document.getElementById(id); }
+
+  function showError(message) {
+    var banner = el("error-banner");
+    banner.textContent = message;
+    banner.style.display = "block";
+  }
+
+  function clearError() {
+    el("error-banner").style.display = "none";
+  }
+
+  function getJSON(path) {
+    return fetch(path, { headers: { Accept: "application/json" } }).then(function (resp) {
+      if (!resp.ok) {
+        throw new Error(path + " -> HTTP " + resp.status);
+      }
+      return resp.json();
+    });
+  }
+
+  function renderInfo(info) {
+    el("app-name").textContent = info.name || "logspine";
+    el("app-version").textContent = info.version || "(unversioned)";
+  }
+
+  function renderHealth(health) {
+    var badge = el("health-badge");
+    var status = (health.status || "unknown").toLowerCase();
+    badge.textContent = status;
+    badge.className = "badge " + status;
+
+    var body = el("checks-body");
+    body.innerHTML = "";
+    (health.checks || []).forEach(function (c) {
+      var tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td>" + escapeHtml(c.name) + "</td>" +
+        "<td>" + escapeHtml(c.status) + "</td>" +
+        "<td>" + escapeHtml(c.detail || "") + "</td>";
+      body.appendChild(tr);
+    });
+  }
+
+  function renderMetrics(metrics) {
+    var body = el("metrics-body");
+    body.innerHTML = "";
+    (metrics.samples || []).forEach(function (s) {
+      var tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td>" + escapeHtml(s.name) + "</td>" +
+        "<td>" + escapeHtml(s.kind) + "</td>" +
+        "<td>" + escapeHtml(String(s.value)) + "</td>";
+      body.appendChild(tr);
+    });
+  }
+
+  function renderStreams(streams) {
+    var body = el("streams-body");
+    body.innerHTML = "";
+    streams.forEach(function (st) {
+      var tr = document.createElement("tr");
+      tr.className = "stream-row";
+      tr.dataset.name = st.name;
+      tr.innerHTML =
+        "<td>" + escapeHtml(st.name) + "</td>" +
+        "<td>" + st.start_offset + "</td>" +
+        "<td>" + st.next_offset + "</td>" +
+        "<td>" + st.high_watermark + "</td>" +
+        "<td>" + st.records + "</td>" +
+        "<td>" + st.bytes + "</td>" +
+        "<td>" + st.segments + "</td>" +
+        "<td>" + st.replicas + "</td>";
+      tr.addEventListener("click", function () {
+        expandedStream = expandedStream === st.name ? null : st.name;
+        refreshStreamDetail();
+      });
+      body.appendChild(tr);
+    });
+  }
+
+  function refreshStreamDetail() {
+    var container = el("stream-detail");
+    if (!expandedStream) {
+      container.innerHTML = "";
+      return;
+    }
+    var name = expandedStream;
+    Promise.all([
+      getJSON("/api/streams/" + encodeURIComponent(name) + "/segments"),
+      getJSON("/api/streams/" + encodeURIComponent(name) + "/records?offset=0&limit=20")
+    ]).then(function (results) {
+      if (expandedStream !== name) {
+        return;
+      }
+      var segments = results[0].segments || [];
+      var records = results[1].records || [];
+
+      var html = "<div class='detail-block'>";
+      html += "<h2>Segments of " + escapeHtml(name) + "</h2>";
+      html += "<table><thead><tr><th>base offset</th><th>end offset</th><th>bytes</th><th>sealed</th></tr></thead><tbody>";
+      segments.forEach(function (sg) {
+        html += "<tr><td>" + sg.base_offset + "</td><td>" + sg.end_offset + "</td><td>" +
+          sg.bytes + "</td><td>" + sg.sealed + "</td></tr>";
+      });
+      html += "</tbody></table>";
+
+      html += "<h2>Recent records of " + escapeHtml(name) + "</h2>";
+      html += "<div class='note'>key / value are shown base64-encoded, exactly as the API returns them.</div>";
+      html += "<table><thead><tr><th>offset</th><th>kind</th><th>time</th><th>key (base64)</th><th>value (base64)</th></tr></thead><tbody>";
+      records.forEach(function (r) {
+        html += "<tr><td>" + r.offset + "</td><td>" + escapeHtml(r.kind) + "</td><td>" +
+          escapeHtml(nanosToLocal(r.time_unix_nano)) + "</td><td><code>" + escapeHtml(r.key_base64) +
+          "</code></td><td><code>" + escapeHtml(r.value_base64) + "</code></td></tr>";
+      });
+      html += "</tbody></table></div>";
+
+      container.innerHTML = html;
+    }).catch(function (err) {
+      container.innerHTML = "<div class='detail-block muted'>could not load details for " +
+        escapeHtml(name) + ": " + escapeHtml(err.message) + "</div>";
+    });
+  }
+
+  function nanosToLocal(ns) {
+    if (!ns) {
+      return "-";
+    }
+    return new Date(ns / 1e6).toISOString();
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function poll() {
+    Promise.allSettled([
+      getJSON("/api/info"),
+      getJSON("/api/health"),
+      getJSON("/api/metrics"),
+      getJSON("/api/streams")
+    ]).then(function (results) {
+      var failures = results.filter(function (r) { return r.status === "rejected"; });
+      if (failures.length === results.length) {
+        showError("Unable to reach the logspine API: " + failures[0].reason.message);
+        return;
+      }
+      clearError();
+      if (results[0].status === "fulfilled") renderInfo(results[0].value);
+      if (results[1].status === "fulfilled") renderHealth(results[1].value);
+      if (results[2].status === "fulfilled") renderMetrics(results[2].value);
+      if (results[3].status === "fulfilled") renderStreams(results[3].value.streams || []);
+      if (failures.length > 0) {
+        showError("Some endpoints failed to respond: " + failures.map(function (f) { return f.reason.message; }).join("; "));
+      }
+      refreshStreamDetail();
+      el("last-poll").textContent = "updated " + new Date().toLocaleTimeString();
+    });
+  }
+
+  poll();
+  setInterval(poll, POLL_MS);
+})();
+</script>
+</body>
+</html>
