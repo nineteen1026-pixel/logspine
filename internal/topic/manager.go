@@ -112,12 +112,14 @@ func (m *Manager) Len() int {
 	return len(m.streams)
 }
 
-// Stream returns the named stream, if tracked.
+// Stream returns the named stream, if tracked. A name that is not tracked
+// reports both a nil stream and a false ok, so callers can distinguish
+// "missing" from a live stream without risking a nil dereference.
 func (m *Manager) Stream(name string) (*Stream, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	s := m.streams[name]
-	return s, true
+	s, ok := m.streams[name]
+	return s, ok
 }
 
 // Create opens a brand new stream named name and starts tracking it. It
@@ -133,9 +135,15 @@ func (m *Manager) Create(name string) (*Stream, error) {
 	if _, exists := m.streams[name]; exists {
 		return nil, errs.New(errs.KindConflict, op, "stream already exists")
 	}
+	// Reserve the name with a nil placeholder so a concurrent Create of the
+	// same name sees the conflict rather than racing into a double open. The
+	// reservation must be released on failure: a stream whose open never
+	// succeeded is not tracked, and leaving the nil entry behind would make
+	// Len over-count it and block every later retry with "already exists".
 	m.streams[name] = nil
 	s, err := openStream(m.cfg, name, m.clock, m.metrics, m.subs)
 	if err != nil {
+		delete(m.streams, name)
 		return nil, err
 	}
 	m.streams[name] = s
