@@ -148,9 +148,6 @@ func (s *Server) recoverStreams() (int, error) {
 		})
 		if err != nil {
 			s.checks.Set("recovery", health.StatusFailed, name+": "+err.Error())
-			if errs.KindOf(err) == errs.KindInvalid {
-				continue
-			}
 			return total, errs.Wrapf(errs.KindCorrupt, "server.New", err, "recovering stream %q", name)
 		}
 		total += len(report.Repairs)

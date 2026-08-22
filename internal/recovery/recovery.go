@@ -143,16 +143,15 @@ func Run(opts Options) (Report, error) {
 	for i, base := range offsets {
 		seg, err := segment.Open(opts.Dir, base, opts.IndexInterval)
 		if err != nil {
-			if errs.KindOf(err) == errs.KindInvalid {
-				continue
-			}
-			return Report{}, err
+			return Report{}, errs.Wrapf(errs.KindCorrupt, "recovery.Run", err,
+				"opening segment %q", fsutil.SegmentName(base))
 		}
 		segs = append(segs, seg)
 
 		res, err := seg.Scan()
 		if err != nil {
-			return Report{}, err
+			return Report{}, errs.Wrapf(errs.KindCorrupt, "recovery.Run", err,
+				"scanning segment %q", fsutil.SegmentName(base))
 		}
 		results[i] = res
 
