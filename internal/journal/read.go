@@ -103,7 +103,7 @@ func (j *Journal) Segments() []retention.SegmentInfo {
 	for i, e := range entries {
 		out[i] = retention.SegmentInfo{
 			BaseOffset:      e.BaseOffset,
-			EndOffset:       e.EndOffset - 1,
+			EndOffset:       e.EndOffset,
 			Bytes:           e.Bytes,
 			CreatedUnixNano: e.CreatedUnixNano,
 			Sealed:          e.Sealed,
