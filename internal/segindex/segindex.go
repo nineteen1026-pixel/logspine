@@ -105,11 +105,13 @@ func (ix *Index) TruncateAfter(position int64) int {
 	return removed
 }
 
-// CountBetween reports how many entries fall in [fromOffset, toOffset).
+// CountBetween reports how many entries fall in [fromOffset, toOffset). The
+// upper bound is exclusive so that adjacent ranges — [a, b) and [b, c) —
+// partition the entries without the shared boundary being counted twice.
 func (ix *Index) CountBetween(fromOffset, toOffset uint64) int {
 	n := 0
 	for _, e := range ix.entries {
-		if e.Offset >= fromOffset && e.Offset <= toOffset {
+		if e.Offset >= fromOffset && e.Offset < toOffset {
 			n++
 		}
 	}

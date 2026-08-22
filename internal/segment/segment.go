@@ -117,6 +117,9 @@ func (s *Segment) Index() *segindex.Index {
 }
 
 // IndexDensity reports actual and expected checkpoints in [fromOffset, toOffset).
+// The upper bound is exclusive: a checkpoint sitting exactly on toOffset belongs
+// to the next range, so a span that is a whole multiple of the interval yields
+// span/interval + 1 checkpoints only when the trailing boundary is interior.
 func (s *Segment) IndexDensity(fromOffset, toOffset uint64) (count, expected int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -126,6 +129,9 @@ func (s *Segment) IndexDensity(fromOffset, toOffset uint64) (count, expected int
 	}
 	span := toOffset - fromOffset
 	expected = int(span/uint64(s.interval)) + 1
+	if span%uint64(s.interval) == 0 {
+		expected--
+	}
 	return count, expected
 }
 
