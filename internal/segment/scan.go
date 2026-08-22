@@ -120,6 +120,9 @@ func (s *Segment) Read(offset uint64) (record.Record, error) {
 
 // ReadFrom decodes up to maxRecords records from offset; a non-positive
 // maxRecords means no limit, and reaching the end just stops the read.
+// The returned slice is freshly allocated per call, so a caller may hold it
+// across later reads without it being overwritten. ReadFrom holds no write
+// lock, so it runs concurrently with other readers and a serialized Append.
 func (s *Segment) ReadFrom(offset uint64, maxRecords int) ([]record.Record, error) {
 	buf, startOffset, base, next, err := s.readRange(offset)
 	if err != nil {
@@ -128,9 +131,13 @@ func (s *Segment) ReadFrom(offset uint64, maxRecords int) ([]record.Record, erro
 	if offset < base || offset > next {
 		return nil, errs.New(errs.KindNotFound, "segment.ReadFrom", "offset out of range")
 	}
-	s.mu.Lock()
-	out := s.scratch[:0]
-	s.mu.Unlock()
+	// next-base equals count (an int), so int(next-offset) cannot overflow;
+	// maxRecords tightens the bound when set.
+	cap := int(next - offset)
+	if maxRecords > 0 && maxRecords < cap {
+		cap = maxRecords
+	}
+	out := make([]record.Record, 0, cap)
 	pos := 0
 	for cur := startOffset; cur < next; cur++ {
 		r, n, err := record.Decode(buf[pos:])
@@ -146,9 +153,6 @@ func (s *Segment) ReadFrom(offset uint64, maxRecords int) ([]record.Record, erro
 			break
 		}
 	}
-	s.mu.Lock()
-	s.scratch = out
-	s.mu.Unlock()
 	return out, nil
 }
 

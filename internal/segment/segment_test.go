@@ -195,6 +195,102 @@ func TestReadFromStopsAtEnd(t *testing.T) {
 	}
 }
 
+// TestReadFromResultOwnership locks in the ownership contract: a caller
+// that holds a previous ReadFrom result across a later, non overlapping
+// ReadFrom sees no mutation. This is the bug where a shared scratch slice
+// let the second read overwrite the first reader's records.
+func TestReadFromResultOwnership(t *testing.T) {
+	dir := t.TempDir()
+	c := clock.NewManualEpoch()
+	seg, err := Create(dir, 0, DefaultTestInterval)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer seg.Close()
+	for i, v := range []string{"zero", "one", "two", "three"} {
+		if _, err := seg.Append(rec(c, uint64(i), v, "value-"+v)); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+	}
+
+	first, err := seg.ReadFrom(0, 2)
+	if err != nil {
+		t.Fatalf("ReadFrom(0, 2): %v", err)
+	}
+	if len(first) != 2 {
+		t.Fatalf("ReadFrom(0, 2) returned %d records, want 2", len(first))
+	}
+	// Snapshot what the caller is entitled to keep.
+	snap := make([]record.Record, len(first))
+	for i, r := range first {
+		snap[i] = r.Clone()
+	}
+
+	if _, err := seg.ReadFrom(2, 2); err != nil {
+		t.Fatalf("ReadFrom(2, 2): %v", err)
+	}
+
+	for i, want := range snap {
+		got := first[i]
+		if got.Offset != want.Offset {
+			t.Fatalf("first[%d].Offset = %d, want %d (result mutated by a later read)", i, got.Offset, want.Offset)
+		}
+		if !bytes.Equal(got.Key, want.Key) {
+			t.Fatalf("first[%d].Key = %q, want %q (result mutated by a later read)", i, got.Key, want.Key)
+		}
+		if !bytes.Equal(got.Value, want.Value) {
+			t.Fatalf("first[%d].Value = %q, want %q (result mutated by a later read)", i, got.Value, want.Value)
+		}
+	}
+}
+
+// TestReadFromConcurrentReaders keeps a ReadFrom result across concurrent,
+// overlapping reads and appends, so the race detector and the ownership
+// contract both have to hold under contention.
+func TestReadFromConcurrentReaders(t *testing.T) {
+	dir := t.TempDir()
+	c := clock.NewManualEpoch()
+	seg, err := Create(dir, 0, 4)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer seg.Close()
+	for i := 0; i < 8; i++ {
+		if _, err := seg.Append(rec(c, uint64(i), "k", "v")); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+	}
+
+	first, err := seg.ReadFrom(0, 2)
+	if err != nil {
+		t.Fatalf("ReadFrom(0, 2): %v", err)
+	}
+	snap := make([]record.Record, len(first))
+	for i, r := range first {
+		snap[i] = r.Clone()
+	}
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = seg.ReadFrom(2, 4)
+				_, _ = seg.ReadFrom(0, 0)
+				_, _ = seg.Read(0)
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, want := range snap {
+		if got := first[i]; got.Offset != want.Offset || !bytes.Equal(got.Key, want.Key) || !bytes.Equal(got.Value, want.Value) {
+			t.Fatalf("first[%d] mutated by concurrent readers: got %+v, want %+v", i, got, want)
+		}
+	}
+}
+
 func TestReadDoesNotAliasBuffer(t *testing.T) {
 	dir := t.TempDir()
 	c := clock.NewManualEpoch()

@@ -30,7 +30,6 @@ type Segment struct {
 	count      int
 	bytes      int64
 	closed     bool
-	scratch    []record.Record
 }
 
 // Create makes a brand new segment file for baseOffset in dir, creating dir
