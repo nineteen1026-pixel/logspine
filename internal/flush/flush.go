@@ -146,12 +146,19 @@ func (s *Scheduler) Pending() (bytes int64, records int) {
 // snapshot taken before an in-flight fsync started, so a Sync that runs
 // without holding the caller's lock doesn't have to fall back to a full
 // reset that would also discard whatever activity landed during the fsync.
+// Both counters must be subtracted together: dropping only bytes would
+// leave records growing unbounded, so every append past the first
+// threshold would look due again.
 func (s *Scheduler) MarkFlushed(bytes int64, records int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bytes -= bytes
 	if s.bytes < 0 {
 		s.bytes = 0
+	}
+	s.records -= records
+	if s.records < 0 {
+		s.records = 0
 	}
 	s.lastSync = s.clock.Now()
 }

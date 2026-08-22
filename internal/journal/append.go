@@ -87,13 +87,15 @@ func (j *Journal) appendLocked(r record.Record) (uint64, error) {
 }
 
 // autoSyncLocked runs the flush triggered automatically by the append that
-// just crossed a Policy threshold. It drops mu around the actual fsync so a
-// heavy incoming write burst is never stalled behind a slow disk flush.
+// just crossed a Policy threshold. Callers hold mu for writing and it stays
+// held across the fsync: the package's locking discipline is that Append,
+// Sync and Close never interleave, so a concurrent append waits for the
+// in-flight flush to finish rather than each waiting append deciding it too
+// is due and firing its own redundant fsync. That serialization is what
+// keeps journal.syncs close to one flush per threshold's worth of data
+// under a burst instead of one per append.
 func (j *Journal) autoSyncLocked(active *segment.Segment) error {
-	j.mu.Unlock()
-	err := active.Sync()
-	j.mu.Lock()
-	if err != nil {
+	if err := active.Sync(); err != nil {
 		return err
 	}
 	if err := j.updateActiveEntryLocked(active); err != nil {
@@ -102,8 +104,7 @@ func (j *Journal) autoSyncLocked(active *segment.Segment) error {
 	if err := j.man.Save(); err != nil {
 		return err
 	}
-	pendingBytes, pendingRecords := j.sched.Pending()
-	j.sched.MarkFlushed(pendingBytes, pendingRecords)
+	j.sched.Synced()
 	j.metrics.Counter("journal.syncs").Inc()
 	return nil
 }
