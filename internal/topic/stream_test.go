@@ -252,6 +252,80 @@ func TestStreamObserveAckValidation(t *testing.T) {
 	}
 }
 
+// TestStreamObserveAckRejectedLeavesNothingBehind asserts the atomicity of
+// a rejected acknowledgement: every rejection path must leave the replica
+// map, the high watermark and the checkpoint exactly as they were, and a
+// later valid acknowledgement must still advance them normally.
+func TestStreamObserveAckRejectedLeavesNothingBehind(t *testing.T) {
+	dir := t.TempDir()
+	c := clock.NewManualEpoch()
+	s := mustOpenStream(t, testConfig(dir), "s1", c)
+	defer s.Close()
+
+	// An empty log has NextOffset 0, so any acknowledgement that would
+	// promote a high watermark past 0 must be rejected atomically: with
+	// MinAcks 1 a single ack of offset 5 would pin the high watermark at 5,
+	// which the journal refuses. The rejection must not advance the
+	// checkpoint or register the replica anyway.
+	if err := s.ObserveAck("r1", 5); errs.KindOf(err) != errs.KindInvalid {
+		t.Fatalf("ObserveAck past empty log = %v, want KindInvalid", err)
+	}
+	st := s.Stats()
+	if st.Replicas != 0 {
+		t.Fatalf("Replicas after rejected ack = %d, want 0", st.Replicas)
+	}
+	if st.HighWatermark != 0 {
+		t.Fatalf("HighWatermark after rejected ack = %d, want 0", st.HighWatermark)
+	}
+	if st.StableOffset != 0 {
+		t.Fatalf("StableOffset after rejected ack = %d, want 0", st.StableOffset)
+	}
+	if cp := s.Checkpoint(); !cp.Empty() {
+		t.Fatalf("Checkpoint = %+v after rejected ack, want empty", cp)
+	}
+
+	// An empty replica name is rejected too, and likewise leaves nothing.
+	if err := s.ObserveAck("", 0); errs.KindOf(err) != errs.KindInvalid {
+		t.Fatalf("ObserveAck empty name = %v, want KindInvalid", err)
+	}
+	if got := s.Stats().Replicas; got != 0 {
+		t.Fatalf("Replicas after empty-name ack = %d, want 0", got)
+	}
+
+	// Now append two records and confirm a valid acknowledgement still
+	// advances the high watermark and checkpoint - the rejected calls above
+	// must not have poisoned the stream.
+	if _, err := s.Append([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if _, err := s.Append([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := s.ObserveAck("r1", 2); err != nil {
+		t.Fatalf("valid ObserveAck after rejections: %v", err)
+	}
+	st = s.Stats()
+	if st.Replicas != 1 {
+		t.Fatalf("Replicas = %d, want 1", st.Replicas)
+	}
+	if st.HighWatermark != 2 {
+		t.Fatalf("HighWatermark = %d, want 2", st.HighWatermark)
+	}
+	if st.StableOffset != 2 {
+		t.Fatalf("StableOffset = %d, want 2", st.StableOffset)
+	}
+
+	// An acknowledgement past the (now grown) log end is still rejected and
+	// still leaves the just-advanced state untouched.
+	if err := s.ObserveAck("r1", 3); errs.KindOf(err) != errs.KindInvalid {
+		t.Fatalf("ObserveAck past log end = %v, want KindInvalid", err)
+	}
+	st = s.Stats()
+	if st.HighWatermark != 2 || st.StableOffset != 2 || st.Replicas != 1 {
+		t.Fatalf("state after rejected ack = %+v, want hw=2 stable=2 replicas=1", st)
+	}
+}
+
 func TestStreamConcurrentAppendReadStats(t *testing.T) {
 	dir := t.TempDir()
 	c := clock.NewManualEpoch()

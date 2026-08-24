@@ -225,13 +225,31 @@ func (s *Stream) CompactedView() (compact.Result, error) {
 // folds the resulting quorum high watermark into the journal and the
 // checkpoint together under mu, so neither is ever seen out of step with
 // the other.
+//
+// A rejected acknowledgement changes nothing. The quorum preview and the
+// log-end check both run before any component is touched, so an empty
+// replica name, a regressing offset or an offset past the end of the log
+// returns an error leaving the replica map, the high watermark and the
+// checkpoint exactly as they were - and a subsequent valid acknowledgement
+// proceeds normally.
 func (s *Stream) ObserveAck(replica string, offset uint64) error {
-	if err := s.acks.Observe(replica, offset); err != nil {
+	const op = "topic.Stream.ObserveAck"
+	hw, err := s.acks.PreviewObserve(replica, offset)
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hw := s.acks.HighWatermark()
+	// An acknowledgement that would promote a high watermark past the log
+	// end promises readers data the journal cannot yet back; reject it
+	// before the quorum or the checkpoint are advanced, since neither can
+	// be un-advanced once written.
+	if hw > s.j.NextOffset() {
+		return errs.New(errs.KindInvalid, op, "acknowledgement offset exceeds the log end")
+	}
+	if err := s.acks.Observe(replica, offset); err != nil {
+		return err
+	}
 	if err := s.ckpt.Set(hw, segmentBaseFor(s.j.Segments(), hw)); err != nil {
 		return err
 	}

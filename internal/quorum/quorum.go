@@ -55,22 +55,72 @@ func (t *Tracker) MinAcks() int {
 // monotonic per replica - a fetch protocol reporting a smaller offset than
 // it already confirmed points at a bug in the caller, not a legitimate
 // replication event, so it is rejected rather than silently accepted.
+//
+// A rejected observation records nothing: the map, Count, HighWatermark and
+// every accessor stay exactly as they were, so a caller that folds the
+// result into other components never finds a ghost acknowledgement left
+// behind by a call that returned an error.
 func (t *Tracker) Observe(replica string, offset uint64) error {
-	const op = "quorum.Tracker.Observe"
-	if replica == "" {
-		t.mu.Lock()
-		t.acks[replica] = Ack{Replica: replica, Offset: offset, AtUnixNano: clock.UnixNano(t.clock.Now())}
-		t.mu.Unlock()
-		return errs.New(errs.KindInvalid, op, "replica name must not be empty")
-	}
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if prev, ok := t.acks[replica]; ok && offset < prev.Offset {
-		return errs.New(errs.KindConflict, op, "replica offset must not regress")
+	if err := t.validateAckLocked(replica, offset); err != nil {
+		return err
 	}
 	t.acks[replica] = Ack{Replica: replica, Offset: offset, AtUnixNano: clock.UnixNano(t.clock.Now())}
 	return nil
+}
+
+// PreviewObserve reports whether Observe would accept (replica, offset) and,
+// if it would, the high watermark that recording it would produce - without
+// changing any recorded state. A caller that folds the high watermark into
+// other components (a journal, a checkpoint) can use it to reject an
+// acknowledgement before any of those components has been touched, so a
+// rejected acknowledgement leaves nothing behind in any of them.
+func (t *Tracker) PreviewObserve(replica string, offset uint64) (newHighWatermark uint64, err error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.validateAckLocked(replica, offset); err != nil {
+		return 0, err
+	}
+	return t.highWatermarkIfLocked(replica, offset), nil
+}
+
+// validateAckLocked enforces the Observe acceptance rules against the acks
+// the caller already holds a lock over: a name must be present and the offset
+// must not regress below the one already on record for that replica.
+func (t *Tracker) validateAckLocked(replica string, offset uint64) error {
+	const op = "quorum.Tracker.Observe"
+	if replica == "" {
+		return errs.New(errs.KindInvalid, op, "replica name must not be empty")
+	}
+	if prev, ok := t.acks[replica]; ok && offset < prev.Offset {
+		return errs.New(errs.KindConflict, op, "replica offset must not regress")
+	}
+	return nil
+}
+
+// highWatermarkIfLocked returns the high watermark that would result from
+// recording (replica, offset) on top of the current acks, without changing
+// any state. It mirrors HighWatermark, including the below-quorum zero, so a
+// preview and the value HighWatermark reports after a matching Observe agree.
+func (t *Tracker) highWatermarkIfLocked(replica string, offset uint64) uint64 {
+	count := len(t.acks)
+	if _, ok := t.acks[replica]; !ok {
+		count++
+	}
+	if count < t.minAcks {
+		return 0
+	}
+	offsets := make([]uint64, 0, count)
+	for name, a := range t.acks {
+		if name == replica {
+			continue
+		}
+		offsets = append(offsets, a.Offset)
+	}
+	offsets = append(offsets, offset)
+	sort.Slice(offsets, func(i, j int) bool { return offsets[i] > offsets[j] })
+	return offsets[t.minAcks-1]
 }
 
 // Forget removes a replica from tracking, typically once it has been

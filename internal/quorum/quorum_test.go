@@ -31,21 +31,37 @@ func TestObserveRejectsEmptyName(t *testing.T) {
 	if errs.KindOf(err) != errs.KindInvalid {
 		t.Fatalf("expected KindInvalid, got %v", err)
 	}
+	// A rejected observation must leave nothing behind: no ghost entry under
+	// the empty name, no Count bump and no high watermark.
+	if got := tr.Count(); got != 0 {
+		t.Fatalf("Count after rejected Observe = %d, want 0", got)
+	}
+	if _, ok := tr.LastAck(""); ok {
+		t.Fatalf("LastAck(\"\") present after a rejected Observe")
+	}
+	if hw := tr.HighWatermark(); hw != 0 {
+		t.Fatalf("HighWatermark after rejected Observe = %d, want 0", hw)
+	}
+	if _, err := tr.Offsets()[""]; err {
+		t.Fatalf("Offsets contains the empty name after a rejected Observe")
+	}
 }
 
-func TestObserveRejectsRegression(t *testing.T) {
+func TestObserveRejectsRegressionLeavesNoTrace(t *testing.T) {
 	tr := NewTracker(1, clock.NewManualEpoch())
 	if err := tr.Observe("r1", 10); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	err := tr.Observe("r1", 9)
-	if errs.KindOf(err) != errs.KindConflict {
+	if err := tr.Observe("r1", 9); errs.KindOf(err) != errs.KindConflict {
 		t.Fatalf("expected KindConflict, got %v", err)
 	}
 	// The rejected observation must not have overwritten the prior ack.
 	ack, ok := tr.LastAck("r1")
 	if !ok || ack.Offset != 10 {
 		t.Fatalf("expected offset to remain 10, got %+v", ack)
+	}
+	if got := tr.Count(); got != 1 {
+		t.Fatalf("Count = %d, want 1 (no duplicate entry)", got)
 	}
 }
 
@@ -84,6 +100,58 @@ func TestHighWatermarkSingleReplicaQuorumOne(t *testing.T) {
 	tr.Observe("r1", 42)
 	if hw := tr.HighWatermark(); hw != 42 {
 		t.Fatalf("HighWatermark = %d, want 42", hw)
+	}
+}
+
+func TestPreviewObserveReportsWithoutMutating(t *testing.T) {
+	tr := NewTracker(2, clock.NewManualEpoch())
+	tr.Observe("r1", 100)
+	tr.Observe("r2", 80)
+	// Current watermark is the 2nd highest of {100, 80} = 80.
+	if hw := tr.HighWatermark(); hw != 80 {
+		t.Fatalf("HighWatermark = %d, want 80", hw)
+	}
+
+	// A preview of a new replica at 90 lifts the 2nd highest of
+	// {100, 90, 80} to 90, and must report that value without recording r3.
+	hw, err := tr.PreviewObserve("r3", 90)
+	if err != nil {
+		t.Fatalf("PreviewObserve: %v", err)
+	}
+	if hw != 90 {
+		t.Fatalf("preview high watermark = %d, want 90", hw)
+	}
+	if got := tr.Count(); got != 2 {
+		t.Fatalf("Count after preview = %d, want 2 (preview must not record)", got)
+	}
+	if _, ok := tr.LastAck("r3"); ok {
+		t.Fatalf("LastAck(r3) present after a preview")
+	}
+	// The previewed watermark must match the one a matching Observe produces.
+	if err := tr.Observe("r3", 90); err != nil {
+		t.Fatalf("Observe after preview: %v", err)
+	}
+	if got := tr.HighWatermark(); got != hw {
+		t.Fatalf("HighWatermark after Observe = %d, want previewed %d", got, hw)
+	}
+}
+
+func TestPreviewObserveSharesRejectionRules(t *testing.T) {
+	tr := NewTracker(1, clock.NewManualEpoch())
+	tr.Observe("r1", 10)
+
+	if _, err := tr.PreviewObserve("", 5); errs.KindOf(err) != errs.KindInvalid {
+		t.Fatalf("preview empty name = %v, want KindInvalid", err)
+	}
+	if _, err := tr.PreviewObserve("r1", 9); errs.KindOf(err) != errs.KindConflict {
+		t.Fatalf("preview regressing offset = %v, want KindConflict", err)
+	}
+	// Neither rejected preview recorded anything.
+	if got := tr.Count(); got != 1 {
+		t.Fatalf("Count = %d, want 1", got)
+	}
+	if ack, _ := tr.LastAck("r1"); ack.Offset != 10 {
+		t.Fatalf("r1 offset = %d, want 10 (regression preview overwrote it)", ack.Offset)
 	}
 }
 
