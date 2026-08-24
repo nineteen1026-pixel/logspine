@@ -112,17 +112,24 @@ func (m *Manager) Len() int {
 	return len(m.streams)
 }
 
-// Stream returns the named stream, if tracked.
+// Stream returns the named stream, if tracked. ok is true only when the
+// name maps to a non-nil stream: a name that was never added, or one whose
+// Create is still in flight (Create stores a nil placeholder to guard
+// against re-entrant creation), reads as not tracked so callers never
+// receive a nil pointer they might otherwise dereference.
 func (m *Manager) Stream(name string) (*Stream, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	s := m.streams[name]
-	return s, true
+	return s, s != nil
 }
 
 // Create opens a brand new stream named name and starts tracking it. It
 // rejects a name config's own Streams list would have rejected, and a name
-// already tracked, rather than silently reopening or overwriting it.
+// already tracked, rather than silently reopening or overwriting it. A
+// failure leaves no residue: the name is free to retry as soon as the
+// underlying fault (a blocked path, a bad checkpoint, ...) clears, so a
+// transient obstruction does not wedge the name as "already exists".
 func (m *Manager) Create(name string) (*Stream, error) {
 	const op = "topic.Manager.Create"
 	if !validStreamName(name) {
@@ -130,12 +137,17 @@ func (m *Manager) Create(name string) (*Stream, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.streams[name]; exists {
+	if s, exists := m.streams[name]; exists && s != nil {
 		return nil, errs.New(errs.KindConflict, op, "stream already exists")
 	}
+	// Reserve the name with a nil placeholder so a re-entrant Create sees
+	// the slot taken while openStream runs. Drop it on any failure so the
+	// map never holds a nil that Len would count, Stream would surface, or
+	// Close would deref via forEach.
 	m.streams[name] = nil
 	s, err := openStream(m.cfg, name, m.clock, m.metrics, m.subs)
 	if err != nil {
+		delete(m.streams, name)
 		return nil, err
 	}
 	m.streams[name] = s
