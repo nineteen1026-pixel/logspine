@@ -158,7 +158,7 @@ func Compute(p Policy, segs []SegmentInfo, safeOffset uint64, c clock.Clock) Pla
 		switch {
 		case p.MaxBytes > 0 && remainingBytes > p.MaxBytes:
 			reason = "size"
-		case p.MaxAge > 0 && s.Age(c) >= p.MaxAge:
+		case p.MaxAge > 0 && s.Age(c) > p.MaxAge:
 			reason = "age"
 		case p.MaxSegments > 0 && remainingCount > p.MaxSegments:
 			reason = "count"
